@@ -1,468 +1,349 @@
 package com.justepub.reader;
 
-import android.content.ContentResolver;
-import android.content.Context;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.graphics.Canvas;
-import android.graphics.ColorFilter;
-import android.graphics.Paint;
-import android.graphics.PixelFormat;
-import android.graphics.Rect;
-import android.graphics.drawable.BitmapDrawable;
-import android.graphics.drawable.Drawable;
-import android.net.Uri;
-import android.text.Html;
-import android.text.SpannableStringBuilder;
-import android.text.Spanned;
-import android.util.LruCache;
-import android.util.Xml;
+import org.jsoup.nodes.Document;
+import org.jsoup.nodes.Element;
+import org.jsoup.nodes.Node;
+import org.jsoup.nodes.TextNode;
 
-import org.xmlpull.v1.XmlPullParser;
-
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.io.StringReader;
-import java.net.URLDecoder;
-import java.nio.charset.StandardCharsets;
+import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
-/** Small EPUB 2/3 reader for the library and reading screen. */
+import static com.justepub.reader.EpubArchive.tag;
+
+/** Turn each chapter into small, independently laid out reading rows in document order. */
 final class EpubParser {
-    private static final int MAX_PACKAGE_BYTES = 2 * 1024 * 1024;
-    private static final int MAX_BOOK_DOCUMENT_BYTES = 16 * 1024 * 1024;
-    private static final int MAX_BOOK_TEXT_LENGTH = 8 * 1024 * 1024;
-    private static final int MAX_CHAPTER_BYTES = 4 * 1024 * 1024;
-    private static final int MAX_IMAGE_BYTES = 6 * 1024 * 1024;
-    private static final int MAX_TOTAL_IMAGE_BYTES = 40 * 1024 * 1024;
-    private static final int MAX_DECODED_IMAGE_CACHE_BYTES = 12 * 1024 * 1024;
-    private static final LruCache<String, Bitmap> DECODED_IMAGE_CACHE =
-            new LruCache<String, Bitmap>(MAX_DECODED_IMAGE_CACHE_BYTES) {
-                @Override
-                protected int sizeOf(String key, Bitmap value) {
-                    return value.getByteCount();
-                }
-            };
-    private static final Pattern HIDDEN_BLOCKS = Pattern.compile(
-            "(?is)<(script|style|head|svg|iframe|object)[^>]*>.*?</\\1\\s*>");
-    private static final Pattern IMAGE_SOURCE = Pattern.compile(
-            "(?is)<img\\b[^>]*?\\bsrc\\s*=\\s*(['\"])(.*?)\\1");
+    static final int BOLD = 1, ITALIC = 2, UNDERLINE = 4, SUP = 8, SUB = 16, MONO = 32;
+    static final int BODY = 0, HEADING = 1, SUBHEAD = 2, CAPTION = 3, QUOTE = 4;
+    private static final int MAX_CHARS = 12 * 1024 * 1024;
+    private static final int MAX_ROWS = 150000;
+    private static final int INLINE_CACHE = 1024 * 1024;
+    private static final Pattern HIDDEN = Pattern.compile(
+            "(?i)(?:^|;)\\s*(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden)\\b");
+    private static final String[] IMAGE_ATTRIBUTES = {
+            "data-src", "data-original", "src", "xlink:href", "href", "data"
+    };
+    private static final Pattern CANDIDATE = Pattern.compile(
+            "(?i)(?:^|,)\\s*(data:image/[^\\s]+|[^\\s,]+)(?:\\s+[^,]*)?");
 
-    static final class Metadata {
-        final String title;
-        final String author;
+    static final class Image {
+        final String path;       // Normalized ZIP name, or null for embedded or unavailable content.
+        final String embedded;   // An inline SVG or image data URI.
+        final String document;
+        final String alt;
+        private final int chapterRow;
 
-        Metadata(String title, String author) {
-            this.title = title;
-            this.author = author;
+        Image(String path, String embedded, String document, String alt) {
+            this(path, embedded, document, alt, -1);
+        }
+
+        private Image(String path, String embedded, String document, String alt, int chapterRow) {
+            this.path = path;
+            this.embedded = embedded;
+            this.document = document;
+            this.alt = alt;
+            this.chapterRow = chapterRow;
+        }
+
+        static Image reference(EpubArchive archive, String document, String src, String alt) {
+            src = src.trim();
+            if (src.regionMatches(true, 0, "data:image/", 0, 11)) {
+                return new Image(null, src, document, alt);
+            }
+            return new Image(archive.resolve(document, src), null, document, alt);
+        }
+
+        boolean available() { return path != null || embedded != null || chapterRow >= 0; }
+
+        Image materialize(EpubArchive archive) throws IOException {
+            if (chapterRow < 0) return this;
+            // Only re-read this one chapter, on the image worker, when its row comes into view.
+            EpubParser page = new EpubParser(archive, true);
+            page.readChapter(document);
+            if (chapterRow >= page.book.blocks.size()) throw new IOException("Missing illustration.");
+            Image image = page.book.blocks.get(chapterRow).image;
+            if (image == null) throw new IOException("Missing illustration.");
+            return image;
         }
     }
 
-    static final class BookContent {
-        final Metadata metadata;
-        final CharSequence text;
+    static final class Run {
+        final int start, end, style;
+        Run(int start, int end, int style) {
+            this.start = start;
+            this.end = end;
+            this.style = style;
+        }
+    }
 
-        BookContent(Metadata metadata, CharSequence text) {
-            this.metadata = metadata;
+    static final class Block {
+        final String text;
+        final int kind, offset;
+        final Image image;
+        final List<Run> runs;
+
+        Block(String text, int kind, int offset, Image image, List<Run> runs) {
             this.text = text;
+            this.kind = kind;
+            this.offset = offset;
+            this.image = image;
+            this.runs = runs;
         }
     }
 
-    private static final class PackageInfo {
-        String title;
-        String author;
-        final Map<String, String> manifest = new HashMap<>();
-        final List<String> spine = new ArrayList<>();
+    static final class Chapter {
+        final int firstRow;
+        final String title;
+        Chapter(int firstRow, String title) {
+            this.firstRow = firstRow;
+            this.title = title;
+        }
     }
 
-    private EpubParser() { }
+    static final class Book {
+        final List<Block> blocks = new ArrayList<>();
+        final List<Chapter> chapters = new ArrayList<>();
+        int length;
 
-    static Metadata readMetadata(Context context, Uri uri) throws Exception {
-        ContentResolver resolver = context.getContentResolver();
-        String packagePath = null;
-        String fallbackPackage = null;
-        try (InputStream source = resolver.openInputStream(uri);
-             ZipInputStream zip = new ZipInputStream(source)) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (entry.isDirectory()) continue;
-                String name = entry.getName();
-                if ("META-INF/container.xml".equals(name)) {
-                    String container = readEntry(zip, MAX_PACKAGE_BYTES);
-                    packagePath = findPackagePath(container);
-                } else if (name.toLowerCase().endsWith(".opf")) {
-                    if (fallbackPackage == null) fallbackPackage = name;
-                    if (packagePath == null || packagePath.equals(name)) {
-                        PackageInfo info = parsePackage(readEntry(zip, MAX_PACKAGE_BYTES));
-                        if (info.title != null || info.author != null) {
-                            return new Metadata(info.title, info.author);
-                        }
-                    } else {
-                        skipEntry(zip);
-                    }
-                } else {
-                    skipEntry(zip);
-                }
-                zip.closeEntry();
+        int rowAt(int offset) {
+            int start = 0, end = blocks.size();
+            while (start + 1 < end) {
+                int mid = (start + end) / 2;
+                if (blocks.get(mid).offset <= offset) start = mid;
+                else end = mid;
             }
+            return start;
         }
-        if (fallbackPackage != null) {
-            return new Metadata(null, null);
-        }
-        throw new IllegalArgumentException("This file does not contain an EPUB package.");
     }
 
-    static BookContent readBook(Context context, Uri uri) throws Exception {
-        LinkedHashMap<String, String> documents = new LinkedHashMap<>();
-        int totalBytes = 0;
-        try (InputStream source = context.getContentResolver().openInputStream(uri);
-             ZipInputStream zip = new ZipInputStream(source)) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (entry.isDirectory()) continue;
-                String name = entry.getName();
-                String lower = name.toLowerCase();
-                if (lower.endsWith(".opf") || lower.endsWith(".xhtml")
-                        || lower.endsWith(".html") || lower.endsWith(".htm")) {
-                    byte[] bytes = readEntryBytes(zip, MAX_CHAPTER_BYTES);
-                    totalBytes += bytes.length;
-                    if (totalBytes > MAX_BOOK_DOCUMENT_BYTES) {
-                        throw new IllegalArgumentException("This EPUB is too large to open in JustEpub.");
-                    }
-                    documents.put(name, new String(bytes, StandardCharsets.UTF_8));
-                } else {
-                    skipEntry(zip);
-                }
-                zip.closeEntry();
-            }
-        }
+    private final EpubArchive archive;
+    private final BackgroundArt backgrounds;
+    private final boolean singleChapter;
+    private final Map<String, String> sectionNames;
+    private final Book book = new Book();
+    private final StringBuilder text = new StringBuilder();
+    private List<Run> runs;
+    private String document, heading;
+    private int kind, embeddedChars, chapterStart;
+    private boolean space;
+    private char initial;
 
-        String packagePath = null;
-        try (InputStream source = context.getContentResolver().openInputStream(uri);
-             ZipInputStream zip = new ZipInputStream(source)) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (!entry.isDirectory() && "META-INF/container.xml".equals(entry.getName())) {
-                    packagePath = findPackagePath(readEntry(zip, MAX_PACKAGE_BYTES));
-                    break;
-                }
-                skipEntry(zip);
-            }
-        }
-        if (packagePath == null) {
-            for (String name : documents.keySet()) {
-                if (name.toLowerCase().endsWith(".opf")) {
-                    packagePath = name;
-                    break;
-                }
-            }
-        }
-
-        PackageInfo packageInfo = packagePath == null ? new PackageInfo()
-                : parsePackage(documents.get(packagePath));
-        List<String> chapterPaths = new ArrayList<>();
-        String base = packagePath == null ? "" : parentPath(packagePath);
-        for (String id : packageInfo.spine) {
-            String href = packageInfo.manifest.get(id);
-            if (href == null) continue;
-            String resolved = resolvePath(base, href);
-            if (documents.containsKey(resolved)) chapterPaths.add(resolved);
-        }
-        if (chapterPaths.isEmpty()) {
-            for (String name : documents.keySet()) {
-                String lower = name.toLowerCase();
-                if (lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")) {
-                    chapterPaths.add(name);
-                }
-            }
-            Collections.sort(chapterPaths, Comparator.naturalOrder());
-        }
-        if (chapterPaths.isEmpty()) {
-            throw new IllegalArgumentException("No readable chapters were found in this EPUB.");
-        }
-
-        Set<String> imagePaths = findImagePaths(chapterPaths, documents);
-        Map<String, byte[]> images = readReferencedImages(context, uri, imagePaths);
-
-        SpannableStringBuilder bookText = new SpannableStringBuilder();
-        for (String path : chapterPaths) {
-            String html = documents.get(path);
-            if (html == null) continue;
-            String safeHtml = HIDDEN_BLOCKS.matcher(html).replaceAll("");
-            Html.ImageGetter imageGetter = source -> createImageDrawable(
-                    context, images, uri.toString(), parentPath(path), source);
-            Spanned chapter = android.os.Build.VERSION.SDK_INT >= 24
-                    ? Html.fromHtml(safeHtml, Html.FROM_HTML_MODE_LEGACY, imageGetter, null)
-                    : Html.fromHtml(safeHtml, imageGetter, null);
-            String plain = chapter.toString().trim();
-            if (plain.isEmpty()) continue;
-            if (bookText.length() > 0) bookText.append("\n\n\n");
-            int offset = bookText.length();
-            bookText.append(chapter);
-            while (bookText.length() > offset && Character.isWhitespace(bookText.charAt(bookText.length() - 1))) {
-                bookText.delete(bookText.length() - 1, bookText.length());
-            }
-            if (bookText.length() > MAX_BOOK_TEXT_LENGTH) {
-                throw new IllegalArgumentException("This EPUB contains too much text to display.");
-            }
-        }
-        if (bookText.length() == 0) {
-            throw new IllegalArgumentException("No readable text was found in this EPUB.");
-        }
-        Metadata metadata = new Metadata(packageInfo.title, packageInfo.author);
-        return new BookContent(metadata, bookText);
+    private EpubParser(EpubArchive archive, boolean singleChapter) {
+        this.archive = archive;
+        this.backgrounds = new BackgroundArt(archive);
+        this.singleChapter = singleChapter;
+        this.sectionNames = singleChapter ? Collections.emptyMap() : archive.sectionNames();
     }
 
-    private static Set<String> findImagePaths(List<String> chapterPaths, Map<String, String> documents) {
-        Set<String> paths = new LinkedHashSet<>();
-        for (String chapterPath : chapterPaths) {
-            String html = documents.get(chapterPath);
-            if (html == null) continue;
-            java.util.regex.Matcher matcher = IMAGE_SOURCE.matcher(html);
-            while (matcher.find()) {
-                String source = matcher.group(2).trim();
-                String lower = source.toLowerCase();
-                if (source.isEmpty() || lower.startsWith("data:") || lower.startsWith("http:")
-                        || lower.startsWith("https:") || lower.startsWith("//")) continue;
-                String path = resolvePath(parentPath(chapterPath), source);
-                if (isSupportedImage(path)) paths.add(path);
+    static Book read(EpubArchive archive) throws IOException {
+        EpubParser parser = new EpubParser(archive, false);
+        long total = 0;
+        for (String path : archive.spine) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            if (!archive.isImage(path)) total += archive.size(path);
+            if (total > 96L * 1024 * 1024) throw new IOException("This book contains too much markup.");
+            parser.readChapter(path);
+        }
+        if (parser.book.blocks.isEmpty()) throw new IOException("No readable content was found.");
+        return parser.book;
+    }
+
+    private void readChapter(String path) throws IOException {
+        int start = book.blocks.size();
+        chapterStart = start;
+        document = path;
+        heading = "";
+        initial = 0;
+        String title = "";
+        if (archive.isImage(path)) {
+            addImage(new Image(path, null, path, ""));
+        } else {
+            Document doc = archive.chapter(path);
+            doc.outputSettings().prettyPrint(false).syntax(Document.OutputSettings.Syntax.xml);
+            title = doc.title();
+            backgrounds.beginChapter(path, doc);
+            walk(doc.body(), 0, false, 0);
+            flush();
+        }
+        if (book.blocks.size() == start) return;
+        if (sectionNames.containsKey(path)) title = sectionNames.get(path);
+        else if (!heading.isEmpty()) title = heading;
+        else if (title.equalsIgnoreCase(archive.title) || title.isEmpty()) {
+            String first = book.blocks.get(start).text.trim();
+            title = first.length() > 0 && first.length() <= 80 ? first : "";
+        }
+        if (title.isEmpty()) title = "Section " + (book.chapters.size() + 1);
+        book.chapters.add(new Chapter(start, title.substring(0, Math.min(120, title.length()))));
+    }
+
+    private void walk(Node node, int style, boolean pre, int depth) throws IOException {
+        if (node instanceof TextNode) {
+            append(((TextNode) node).getWholeText(), style, pre);
+            return;
+        }
+        if (!(node instanceof Element)) return;
+        if (depth > 128) throw new IOException("This chapter is nested too deeply.");
+        Element el = (Element) node;
+        String name = tag(el);
+        String css = el.attr("style");
+        if (el.hasAttr("hidden") || HIDDEN.matcher(css).find()) return;
+        int previous = kind;
+        boolean block = el.isBlock();
+        if (block) flush();
+        if (block && heading.isEmpty() && (el.hasClass("chapter") || el.hasClass("chapter-title"))) {
+            String candidate = el.ownText();
+            if (!candidate.isEmpty() && candidate.length() <= 120) {
+                kind = HEADING;
+                heading = candidate;
             }
         }
-        return paths;
-    }
-
-    private static boolean isSupportedImage(String path) {
-        String lower = path.toLowerCase();
-        return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
-                || lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".bmp");
-    }
-
-    private static Map<String, byte[]> readReferencedImages(Context context, Uri uri,
-                                                            Set<String> imagePaths) throws Exception {
-        Map<String, byte[]> images = new HashMap<>();
-        if (imagePaths.isEmpty()) return images;
-        int totalBytes = 0;
-        try (InputStream source = context.getContentResolver().openInputStream(uri);
-             ZipInputStream zip = new ZipInputStream(source)) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (entry.isDirectory()) continue;
-                if (!imagePaths.contains(entry.getName())
-                        || totalBytes >= MAX_TOTAL_IMAGE_BYTES) {
-                    skipEntry(zip);
-                } else {
-                    try {
-                        byte[] bytes = readEntryBytes(zip, MAX_IMAGE_BYTES);
-                        if (totalBytes + bytes.length <= MAX_TOTAL_IMAGE_BYTES) {
-                            images.put(entry.getName(), bytes);
-                            totalBytes += bytes.length;
-                        }
-                    } catch (IllegalArgumentException tooLarge) {
-                        // Ignore an oversized illustration and continue with the rest of the book.
-                        skipEntry(zip);
+        switch (name) {
+            case "head": case "script": case "style": case "iframe": case "audio":
+            case "video": case "template": case "noscript": case "canvas": case "title":
+                return;
+            case "picture":
+                Element fallback = el.getElementsByTag("img").first();
+                Image picture = fallback == null ? null : source(fallback);
+                if (picture == null || !picture.available()) {
+                    for (Element candidate : el.getElementsByTag("source")) {
+                        Image alternative = source(candidate);
+                        if (!alternative.available()) continue;
+                        picture = new Image(alternative.path, alternative.embedded, document,
+                                picture == null ? alternative.alt : picture.alt);
+                        break;
                     }
                 }
-                zip.closeEntry();
+                if (picture != null) addImage(picture);
+                return;
+            case "img": case "image": case "object": case "embed":
+                Image image = source(el);
+                if (image.available() || !name.equals("object") || el.childrenSize() == 0) {
+                    addImage(image);
+                    // Printed drop caps often carry the only copy of the word's first letter.
+                    if (image.alt.length() == 1 && Character.isLetter(image.alt.charAt(0))
+                            && (isDropCap(el) || isDropCap(el.parent()))) {
+                        initial = image.alt.charAt(0);
+                    }
+                    return;
+                }
+                break;
+            case "svg":
+                addImage(new Image(null, el.outerHtml(), document, el.select("title").text()));
+                return;
+            case "br": append("\n", style, true); return;
+            case "hr": flush(); return;
+            case "h1": case "h2": case "h3": case "h4": case "h5": case "h6":
+                if (heading.isEmpty()) heading = el.text();
+                kind = name.equals("h1") ? HEADING : SUBHEAD;
+                break;
+            case "figcaption": case "caption": kind = CAPTION; break;
+            case "blockquote": kind = QUOTE; break;
+            case "li": append("\u2022 ", style, false); break;
+            case "pre": pre = true; style |= MONO; break;
+            case "code": style |= MONO; break;
+            case "b": case "strong": style |= BOLD; break;
+            case "i": case "em": case "cite": style |= ITALIC; break;
+            case "u": style |= UNDERLINE; break;
+            case "sup": style |= SUP; break;
+            case "sub": style |= SUB; break;
+        }
+        Image artwork = backgrounds.image(document, el, css);
+        if (artwork != null) addImage(artwork);
+        for (int i = 0; i < el.childNodeSize(); i++) walk(el.childNode(i), style, pre, depth + 1);
+        if (block) flush();
+        kind = previous;
+    }
+
+    private static boolean isDropCap(Element el) {
+        return el != null && (el.hasClass("dropcap") || el.hasClass("drop-cap")
+                || el.hasClass("initial") || el.hasClass("figleft"));
+    }
+
+    private Image source(Element el) {
+        String alt = el.attr("alt");
+        if (alt.isEmpty()) alt = el.attr("title");
+        if (alt.isEmpty()) alt = el.attr("aria-label");
+        for (String key : IMAGE_ATTRIBUTES) {
+            if (!el.hasAttr(key)) continue;
+            Image image = Image.reference(archive, document, el.attr(key), alt);
+            if (image.available()) return image;
+        }
+        if (el.hasAttr("srcset") || el.hasAttr("data-srcset")) {
+            String sources = el.hasAttr("data-srcset") ? el.attr("data-srcset") : el.attr("srcset");
+            Matcher candidate = CANDIDATE.matcher(sources);
+            while (candidate.find()) {
+                Image image = Image.reference(archive, document, candidate.group(1), alt);
+                if (image.available()) return image;
             }
         }
-        return images;
+        return new Image(null, null, document, alt);
     }
 
-    private static Drawable createImageDrawable(Context context, Map<String, byte[]> images,
-                                                String bookId, String chapterDirectory, String source) {
-        if (source == null || source.startsWith("data:")) return null;
-        String imagePath = resolvePath(chapterDirectory, source);
-        byte[] bytes = images.get(imagePath);
-        if (bytes == null || bytes.length == 0) return null;
-
-        BitmapFactory.Options bounds = new BitmapFactory.Options();
-        bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
-
-        float density = context.getResources().getDisplayMetrics().density;
-        int maxWidth = Math.max(1, context.getResources().getDisplayMetrics().widthPixels
-                - Math.round(48 * density));
-        int maxHeight = Math.max(1, context.getResources().getDisplayMetrics().heightPixels
-                - Math.round(220 * density));
-        float scale = Math.min(1f, Math.min(maxWidth / (float) bounds.outWidth,
-                maxHeight / (float) bounds.outHeight));
-        int displayWidth = Math.max(1, Math.round(bounds.outWidth * scale));
-        int displayHeight = Math.max(1, Math.round(bounds.outHeight * scale));
-
-        String cacheKey = bookId + "\u0000" + imagePath;
-        Drawable drawable = new EpubImageDrawable(cacheKey, bytes, bounds.outWidth, bounds.outHeight);
-        drawable.setBounds(0, 0, displayWidth, displayHeight);
-        return drawable;
-    }
-
-    /** Decodes only when the image scrolls into view and keeps a small shared bitmap cache. */
-    private static final class EpubImageDrawable extends Drawable {
-        private final String cacheKey;
-        private final byte[] bytes;
-        private final int sourceWidth;
-        private final int sourceHeight;
-        private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
-
-        EpubImageDrawable(String cacheKey, byte[] bytes, int sourceWidth, int sourceHeight) {
-            this.cacheKey = cacheKey;
-            this.bytes = bytes;
-            this.sourceWidth = sourceWidth;
-            this.sourceHeight = sourceHeight;
-        }
-
-        @Override
-        public void draw(Canvas canvas) {
-            Bitmap bitmap = DECODED_IMAGE_CACHE.get(cacheKey);
-            if (bitmap == null) {
-                bitmap = decodeForDisplay();
-                if (bitmap == null) return;
-                DECODED_IMAGE_CACHE.put(cacheKey, bitmap);
+    private void append(String value, int style, boolean pre) throws IOException {
+        int start = text.length();
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!pre && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f')) {
+                space = text.length() != 0 && text.charAt(text.length() - 1) != '\n';
+                continue;
             }
-            Rect bounds = getBounds();
-            canvas.drawBitmap(bitmap, null, bounds, paint);
-        }
-
-        private Bitmap decodeForDisplay() {
-            Rect bounds = getBounds();
-            int displayWidth = Math.max(1, bounds.width());
-            int displayHeight = Math.max(1, bounds.height());
-            float sampleRatio = Math.max(sourceWidth / (float) displayWidth,
-                    sourceHeight / (float) displayHeight);
-            int sampleSize = 1;
-            while (sampleSize < sampleRatio && sampleSize < 64) sampleSize <<= 1;
-
-            BitmapFactory.Options options = new BitmapFactory.Options();
-            options.inSampleSize = sampleSize;
-            return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
-        }
-
-        @Override
-        public int getIntrinsicWidth() {
-            return Math.max(1, getBounds().width());
-        }
-
-        @Override
-        public int getIntrinsicHeight() {
-            return Math.max(1, getBounds().height());
-        }
-
-        @Override
-        public void setAlpha(int alpha) {
-            paint.setAlpha(alpha);
-            invalidateSelf();
-        }
-
-        @Override
-        public void setColorFilter(ColorFilter colorFilter) {
-            paint.setColorFilter(colorFilter);
-            invalidateSelf();
-        }
-
-        @Override
-        public int getOpacity() {
-            return PixelFormat.TRANSLUCENT;
-        }
-    }
-
-    private static PackageInfo parsePackage(String xml) throws Exception {
-        PackageInfo result = new PackageInfo();
-        if (xml == null) return result;
-        XmlPullParser parser = Xml.newPullParser();
-        parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false);
-        parser.setInput(new StringReader(xml));
-        int event;
-        while ((event = parser.next()) != XmlPullParser.END_DOCUMENT) {
-            if (event != XmlPullParser.START_TAG) continue;
-            String tag = parser.getName();
-            if ("title".equals(tag) && result.title == null) {
-                result.title = parser.nextText().trim();
-            } else if ("creator".equals(tag) && result.author == null) {
-                result.author = parser.nextText().trim();
-            } else if ("item".equals(tag)) {
-                String id = parser.getAttributeValue(null, "id");
-                String href = parser.getAttributeValue(null, "href");
-                if (id != null && href != null) result.manifest.put(id, href);
-            } else if ("itemref".equals(tag)) {
-                String id = parser.getAttributeValue(null, "idref");
-                if (id != null) result.spine.add(id);
+            if (text.length() >= 1800 && (space || text.length() >= 2400 && !Character.isLowSurrogate(c))) {
+                finishRun(start, style);
+                flush();
+                start = 0;
             }
-        }
-        return result;
-    }
-
-    private static String findPackagePath(String xml) throws Exception {
-        XmlPullParser parser = Xml.newPullParser();
-        parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false);
-        parser.setInput(new StringReader(xml));
-        int event;
-        while ((event = parser.next()) != XmlPullParser.END_DOCUMENT) {
-            if (event == XmlPullParser.START_TAG && "rootfile".equals(parser.getName())) {
-                String path = parser.getAttributeValue(null, "full-path");
-                if (path != null) return path;
+            if (space && c != '\n') text.append(' ');
+            space = false;
+            if (initial != 0) {
+                if (Character.isLetter(c)) text.append(initial);
+                initial = 0;
             }
+            text.append(c);
         }
-        return null;
+        finishRun(start, style);
     }
 
-    private static String resolvePath(String base, String href) {
-        String path = href.split("[?#]", 2)[0];
-        try {
-            path = URLDecoder.decode(path.replace("+", "%2B"), "UTF-8");
-        } catch (Exception ignored) { }
-        ArrayList<String> parts = new ArrayList<>();
-        String joined = (base.isEmpty() ? "" : base + "/") + path;
-        for (String part : joined.split("/")) {
-            if (part.isEmpty() || ".".equals(part)) continue;
-            if ("..".equals(part)) {
-                if (!parts.isEmpty()) parts.remove(parts.size() - 1);
+    private void finishRun(int start, int style) {
+        if (style == 0 || start == text.length()) return;
+        if (runs == null) runs = new ArrayList<>();
+        runs.add(new Run(start, text.length(), style));
+    }
+
+    private void flush() throws IOException {
+        space = false;
+        if (text.length() == 0) return;
+        if (!text.toString().trim().isEmpty()) {
+            add(new Block(text.toString(), kind, book.length, null, runs));
+        }
+        text.setLength(0);
+        runs = null;
+    }
+
+    private void addImage(Image image) throws IOException {
+        flush();
+        initial = 0;
+        if (!singleChapter && image.embedded != null) {
+            // Keep short SVG wrappers cheap without retaining a whole book of base64 pictures.
+            int length = image.embedded.length();
+            if (length > 96 * 1024 || embeddedChars + length > INLINE_CACHE) {
+                image = new Image(null, null, document, image.alt, book.blocks.size() - chapterStart);
             } else {
-                parts.add(part);
+                embeddedChars += length;
             }
         }
-        StringBuilder normalized = new StringBuilder();
-        for (String part : parts) {
-            if (normalized.length() > 0) normalized.append('/');
-            normalized.append(part);
+        add(new Block("", BODY, book.length, image, null));
+    }
+
+    private void add(Block block) throws IOException {
+        book.length += (block.image == null ? block.text.length() : 1) + 2;
+        if (book.length > MAX_CHARS || book.blocks.size() >= MAX_ROWS) {
+            throw new IOException("This book has too much content to display.");
         }
-        return normalized.toString();
-    }
-
-    private static String parentPath(String path) {
-        int separator = path.lastIndexOf('/');
-        return separator < 0 ? "" : path.substring(0, separator);
-    }
-
-    private static String readEntry(ZipInputStream zip, int limit) throws Exception {
-        return new String(readEntryBytes(zip, limit), StandardCharsets.UTF_8);
-    }
-
-    private static byte[] readEntryBytes(ZipInputStream zip, int limit) throws Exception {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buffer = new byte[8192];
-        int count;
-        while ((count = zip.read(buffer)) != -1) {
-            if (out.size() + count > limit) {
-                throw new IllegalArgumentException("An EPUB file inside this book is too large.");
-            }
-            out.write(buffer, 0, count);
-        }
-        return out.toByteArray();
-    }
-
-    private static void skipEntry(ZipInputStream zip) throws Exception {
-        byte[] buffer = new byte[8192];
-        while (zip.read(buffer) != -1) { }
+        book.blocks.add(block);
     }
 }

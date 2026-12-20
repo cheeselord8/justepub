@@ -1,0 +1,21 @@
+JustEpub 2.0
+MIT license in JustEpub.txt
+
+jsoup 1.24.1
+https://jsoup.org/
+MIT license in META-INF/jsoup/LICENSE in the APK
+
+AndroidSVG 1.4
+https://github.com/BigBadaboom/androidsvg/tree/Release_1.4
+Paul LeBeau
+Apache License 2.0 in Apache-2.0.txt
+
+AndroidX MultiDex 2.0.1
+https://android.googlesource.com/platform/frameworks/multidex/
+The Android Open Source Project
+Apache License 2.0 in Apache-2.0.txt
+
+desugar_jdk_libs_nio 2.1.5
+https://github.com/google/desugar_jdk_libs
+GNU General Public License, version 2, with the Classpath Exception
+See desugar_jdk_libs.txt
